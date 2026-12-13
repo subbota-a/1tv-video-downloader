@@ -1,0 +1,3 @@
+# Зависимости загрузчика. Ставятся скриптом setup.sh / setup.bat в .venv.
+yt-dlp[default]>=2025.1.15
+imageio-ffmpeg>=0.5.1
