@@ -16,7 +16,7 @@ from pathlib import Path
 import yt_dlp
 from yt_dlp.utils import ExtractorError, PostProcessingError, YoutubeDLError, prepend_extension
 
-from . import adaptive, cache
+from . import adaptive, awake, cache
 from .extractor import FirstTVPageIE
 from .progress import Reporter, YdlLogger, duration, gb
 
@@ -42,6 +42,10 @@ class Failure(Exception):
         super().__init__(message)
         self.retryable = retryable
         self.pause = pause      # своя пауза перед повтором (секунд)
+
+
+class Cancelled(Exception):
+    """Пользователь остановил загрузку (кнопка в окне)."""
 
 
 # --- аргументы ----------------------------------------------------------------
@@ -232,8 +236,15 @@ def build_params(args, ffmpeg, controller, threads, home='.', outtmpl='%(id)s.%(
     if probe:
         params.update({'quiet': True, 'no_warnings': True, 'noprogress': True,
                        'writesubtitles': False, 'postprocessors': []})
-        params.pop('logger', None)
+        params['logger'] = _SilentLogger()   # ошибки предпросмотра объясняет вызывающий
     return params
+
+
+class _SilentLogger:
+    def debug(self, msg):
+        pass
+
+    info = warning = error = debug
 
 
 # --- разбор ошибок ------------------------------------------------------------
@@ -339,7 +350,7 @@ def _fsync_dir(directory):
             os.close(fd)
 
 
-def deliver(src, dest, reporter=None):
+def deliver(src, dest, reporter=None, cancel=None):
     """Переносит готовый файл из временной папки. На тот же диск — переименованием,
     на другой — копированием с прогрессом и сбросом на носитель (fsync), чтобы
     «готово» значило «файл действительно записан» (флешку можно извлекать)."""
@@ -354,6 +365,8 @@ def deliver(src, dest, reporter=None):
         with open(src, 'rb') as fi, open(tmp, 'wb') as fo:
             unsynced = 0
             while chunk := fi.read(COPY_CHUNK):
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
                 fo.write(chunk)
                 unsynced += len(chunk)
                 if unsynced >= COPY_SYNC_EVERY:
@@ -394,7 +407,8 @@ def _subtitle_files(job):
             yield p
 
 
-def _attempt(url, args, ffmpeg, controller, threads, reporter, first, started):
+def _attempt(url, args, ffmpeg, controller, threads, reporter, first, started, cancel=None):
+    """Одна попытка. Возвращает путь к готовому видео."""
     try:
         info = _probe(url, args, ffmpeg, controller, threads)
         base = args.name if args.name is not None else site_filename(info.get('title'), info['id'])
@@ -405,7 +419,7 @@ def _attempt(url, args, ffmpeg, controller, threads, reporter, first, started):
         dest = args.output_dir / f'{filename}.{ext}'
         if dest.exists():
             reporter.message(f'Уже скачано: {dest}')
-            return
+            return dest
 
         job = cache.job_dir(url, args.quality)
         note = cache.prepare(job, url, info['id'], label, info.get('title'))
@@ -419,9 +433,13 @@ def _attempt(url, args, ffmpeg, controller, threads, reporter, first, started):
             reporter.message(note)
         check_space(job, args.output_dir, size)
 
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
         controller.start()
         adaptive.activate(controller)
         reporter.start(controller)
+        if cancel is not None and cancel.is_set():
+            controller.stop(wait=False)   # остановили, пока шла подготовка
         try:
             params = build_params(args, ffmpeg, controller, threads, home=job,
                                   outtmpl=f'{CACHE_NAME}.%(ext)s', reporter=reporter)
@@ -441,35 +459,98 @@ def _attempt(url, args, ffmpeg, controller, threads, reporter, first, started):
         for sub in _subtitle_files(job):
             # video.ru.srt → <имя>.ru.srt
             deliver(sub, args.output_dir / (filename + sub.name[len(CACHE_NAME):]))
-        deliver(video, dest.with_suffix(video.suffix), reporter)
+        final = dest.with_suffix(video.suffix)
+        deliver(video, final, reporter, cancel)
         cache.remove(job)
-        reporter.message(f'[готово] {dest.with_suffix(video.suffix)} ({gb(final_size)}) '
+        reporter.message(f'[готово] {final} ({gb(final_size)}) '
                          f'за {duration(time.monotonic() - started)}')
+        return final
     except (YoutubeDLError, OSError, adaptive.Stopped) as e:
         if controller.restart_reason:
             raise Failure(controller.restart_reason, retryable=True, pause=2) from e
         raise describe_error(e) from e
 
 
-def download_one(url, args, ffmpeg, controller, threads, reporter):
+def download_one(url, args, ffmpeg, controller, threads, reporter, cancel=None):
+    """Качает одно видео с повторами. Возвращает путь к файлу или None.
+    cancel — threading.Event: если он взведён, бросается Cancelled."""
     controller.new_download()
     started = time.monotonic()
     for attempt in range(1, args.attempts + 1):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
         try:
-            _attempt(url, args, ffmpeg, controller, threads, reporter, attempt == 1, started)
-            return True
+            return _attempt(url, args, ffmpeg, controller, threads, reporter,
+                            attempt == 1, started, cancel)
         except Failure as failure:
+            if cancel is not None and cancel.is_set():
+                raise Cancelled() from failure
+            reporter.last_failure = str(failure)
             reporter.message(f'\n{failure}')
             if not failure.retryable:
-                return False
+                return None
             if attempt == args.attempts:
                 reporter.message(f'Попытки закончились ({args.attempts}).')
-                return False
+                return None
             pause = failure.pause if failure.pause is not None else min(60, 5 * 2 ** (attempt - 1))
             reporter.message(f'Повтор через {pause} с (попытка {attempt + 1} из {args.attempts}), '
                              'продолжу с места остановки...')
-            time.sleep(pause)
-    return False
+            if cancel is not None:
+                if cancel.wait(pause):
+                    raise Cancelled() from failure
+            else:
+                time.sleep(pause)
+    return None
+
+
+def make_args(url=None, **overrides):
+    """Параметры по умолчанию (как у командной строки) с заменами — для окна."""
+    args = parse_args([url or 'https://www.1tv.ru/'])
+    for key, value in overrides.items():
+        if not hasattr(args, key):
+            raise AttributeError(key)
+        setattr(args, key, value)
+    return args
+
+
+def probe_info(url, quality='best'):
+    """Быстрый запрос к сайту: что за выпуск. Для предпросмотра в окне."""
+    args = make_args(url, quality=quality)
+    try:
+        info = _probe(url, args, None, None, 1)
+    except (YoutubeDLError, OSError) as e:
+        raise describe_error(e) from e
+    return {
+        'title': info.get('title') or str(info.get('id')),
+        'duration': info.get('duration'),
+        'quality': quality_label(info),
+        'size': estimate_size(info),
+        'filename': site_filename(info.get('title'), str(info.get('id'))),
+        'ext': info.get('ext') or 'mp4',
+    }
+
+
+def setup_engine(args, log):
+    """ffmpeg, регулятор потоков и размер пула. Возвращает (ffmpeg, controller, threads, предупреждения)."""
+    notes = []
+    ffmpeg = find_ffmpeg(args.ffmpeg)
+    if not ffmpeg:
+        notes.append('Внимание: ffmpeg не найден. Видео останется в контейнере MPEG-TS (с расширением .mp4), '
+                     'субтитры сохранятся в формате .vtt. Запустите setup ещё раз, чтобы это исправить.')
+    if adaptive.install():
+        threads = args.threads or args.max_threads
+        if args.threads:
+            controller = adaptive.AdaptiveConcurrency(
+                start=args.threads, minimum=args.threads, maximum=args.threads, log=log)
+        else:
+            controller = adaptive.AdaptiveConcurrency(
+                start=args.start_threads, maximum=args.max_threads, window=args.measure_window, log=log)
+    else:
+        threads = args.threads or FALLBACK_THREADS
+        notes.append('[потоки] не удалось встроиться в эту версию yt-dlp: автоподбор потоков, сторожа '
+                     f'и подробный прогресс отключены, работаю с {threads} потоками')
+        controller = adaptive.AdaptiveConcurrency(start=threads, minimum=threads, maximum=threads)
+    return ffmpeg, controller, threads, notes
 
 
 # --- Ctrl+C -------------------------------------------------------------------
@@ -530,33 +611,18 @@ def main(argv=None):
         print(f'Не могу создать папку «{args.output_dir}»: {e.strerror or e}', file=sys.stderr)
         return 1
 
-    ffmpeg = find_ffmpeg(args.ffmpeg)
-    if not ffmpeg:
-        print('Внимание: ffmpeg не найден. Видео останется в контейнере MPEG-TS (с расширением .mp4), '
-              'субтитры сохранятся в формате .vtt. Запустите setup ещё раз, чтобы это исправить.',
-              file=sys.stderr)
-
-    log = lambda msg: reporter.message(f'[потоки] {msg}')
-    if adaptive.install():
-        threads = args.threads or args.max_threads
-        if args.threads:
-            controller = adaptive.AdaptiveConcurrency(
-                start=args.threads, minimum=args.threads, maximum=args.threads, log=log)
-        else:
-            controller = adaptive.AdaptiveConcurrency(
-                start=args.start_threads, maximum=args.max_threads, window=args.measure_window, log=log)
-    else:
-        threads = args.threads or FALLBACK_THREADS
-        print('[потоки] не удалось встроиться в эту версию yt-dlp: автоподбор потоков, сторожа '
-              f'и подробный прогресс отключены, работаю с {threads} потоками', file=sys.stderr)
-        controller = adaptive.AdaptiveConcurrency(start=threads, minimum=threads, maximum=threads)
+    ffmpeg, controller, threads, notes = setup_engine(
+        args, lambda msg: reporter.message(f'[потоки] {msg}'))
+    for note in notes:
+        print(note, file=sys.stderr)
 
     signal.signal(signal.SIGINT, _on_interrupt)
     failed = []
     try:
-        for url in args.urls:
-            if not download_one(url, args, ffmpeg, controller, threads, reporter):
-                failed.append(url)
+        with awake.keep_awake():
+            for url in args.urls:
+                if not download_one(url, args, ffmpeg, controller, threads, reporter):
+                    failed.append(url)
     except KeyboardInterrupt:
         reporter.finish_line()
         print('\nОстановлено. Запустите ту же команду ещё раз — загрузка продолжится с места остановки.',

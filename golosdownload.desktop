@@ -1,0 +1,13 @@
+[Desktop Entry]
+# Заготовка ярлыка для Linux. Поправьте пути в Exec и Icon на папку, куда
+# скопирована программа, и положите файл в ~/.local/share/applications/
+# (только для себя) или /usr/share/applications/ (для всех).
+Type=Application
+Version=1.0
+Name=Golos Download
+Comment=Загрузка видео с 1tv.ru
+Exec=/opt/GolosDownload/golosdownload.sh
+Icon=/opt/GolosDownload/golosdownload.png
+Terminal=false
+Categories=AudioVideo;Video;Network;
+StartupWMClass=GolosDownload

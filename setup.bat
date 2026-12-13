@@ -31,5 +31,12 @@ echo Устанавливаю зависимости ...
 if errorlevel 1 exit /b 1
 ".venv\Scripts\python.exe" -m pip install --upgrade -r requirements.txt
 if errorlevel 1 exit /b 1
+".venv\Scripts\python.exe" -c "import tkinter" 2>nul
+if errorlevel 1 (
+    echo.
+    echo Внимание: в этом Python нет tkinter - окно программы не запустится.
+    echo Переустановите Python с python.org, отметив "tcl/tk and IDLE", и запустите setup.bat ещё раз.
+)
 echo.
-echo Готово. Запуск: download.bat "ссылка на выпуск"
+echo Готово. Окно программы: GolosDownload.bat
+echo Командная строка:       download.bat "ссылка на выпуск"

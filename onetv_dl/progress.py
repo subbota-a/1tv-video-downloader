@@ -76,6 +76,7 @@ class Reporter:
         self.controller = None     # регулятор (счётчики фрагментов)
         self.http = None           # последний статус yt-dlp, если видео не фрагментами
         self.stage = None          # явная стадия: ('remux', src, tmp) / ('copy', ...)
+        self.last_failure = None   # текст последней ошибки попытки
         self._shown = ''           # что сейчас нарисовано в строке состояния
         self._key = None           # стадия, к которой относится нарисованная строка
         self._rate = Rate()
@@ -158,7 +159,7 @@ class Reporter:
                 if self._key is not None:
                     # Последняя строка стадии — с итоговыми цифрами.
                     with contextlib.suppress(Exception):
-                        self._draw(self._render(self._rate.get()))
+                        self.show_status(self._key, *self._render(self._rate.get()))
                     self.finish_line()
                 self._key = key
                 self._rate = Rate()
@@ -166,7 +167,12 @@ class Reporter:
                 return
             self._render = render
             self._rate.add(value)
-            self._draw(render(self._rate.get()))
+            self.show_status(key, *render(self._rate.get()))
+
+    def show_status(self, stage, line, fraction):
+        """Текущее состояние стадии: строка и доля готовности (0..1 или None).
+        Окно переопределяет этот метод, консоль рисует строку."""
+        self._draw(line)
 
     def _current(self):
         """(стадия, значение счётчика для скорости, функция отрисовки)."""
@@ -195,7 +201,8 @@ class Reporter:
             left = (stats.total - stats.done_count) * avg if avg else None
             return (f'[загрузка] скачано {stats.done_count}/{stats.total} фрагм. ({got} из {total})'
                     f' | склеено {stats.merged} | {speed(rate) if rate is not None else "— МБ/с"}'
-                    f' | осталось {eta(left, rate)} | потоков: {c.limit}')
+                    f' | осталось {eta(left, rate)} | потоков: {c.limit}',
+                    stats.done_count / stats.total)
         return 'download', stats.net_bytes, render
 
     def _merge(self, stats):
@@ -205,7 +212,8 @@ class Reporter:
             left = max(0, total - stats.merged_bytes) if total else None
             return (f'[склейка] склеено {stats.merged}/{stats.total} фрагм.'
                     f' ({gb(stats.merged_bytes)} из {gb(total) if total else "?"})'
-                    f' | {speed(rate) if rate is not None else "— МБ/с"} | осталось {eta(left, rate)}')
+                    f' | {speed(rate) if rate is not None else "— МБ/с"} | осталось {eta(left, rate)}',
+                    stats.merged / stats.total)
         return 'merge', stats.merged_bytes, render
 
     def _remux(self, src, tmp):
@@ -215,7 +223,8 @@ class Reporter:
         def render(rate):
             left = max(0, total - done) if total else None
             return (f'[перепаковка] {gb(done)} из {gb(total) if total else "?"}'
-                    f' | {speed(rate) if rate is not None else "— МБ/с"} | осталось {eta(left, rate)}')
+                    f' | {speed(rate) if rate is not None else "— МБ/с"} | осталось {eta(left, rate)}',
+                    min(1.0, done / total) if total else None)
         return 'remux', done, render
 
     def _copy(self, progress):
@@ -224,7 +233,8 @@ class Reporter:
         def render(rate):
             return (f'[копирование] {gb(done)} из {gb(total)}'
                     f' | {speed(rate) if rate is not None else "— МБ/с"}'
-                    f' | осталось {eta(total - done, rate)}')
+                    f' | осталось {eta(total - done, rate)}',
+                    done / total if total else None)
         return 'copy', done, render
 
     def _http(self, status):
@@ -234,7 +244,8 @@ class Reporter:
         def render(rate):
             left = max(0, total - done) if total else None
             return (f'[загрузка] {gb(done)} из {gb(total) if total else "?"}'
-                    f' | {speed(rate) if rate is not None else "— МБ/с"} | осталось {eta(left, rate)}')
+                    f' | {speed(rate) if rate is not None else "— МБ/с"} | осталось {eta(left, rate)}',
+                    min(1.0, done / total) if total else None)
         return 'http', done, render
 
 

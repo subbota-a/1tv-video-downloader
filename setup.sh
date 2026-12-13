@@ -26,5 +26,13 @@ fi
 echo "Устанавливаю зависимости ..."
 .venv/bin/python -m pip install --upgrade pip
 .venv/bin/python -m pip install --upgrade -r requirements.txt
+if ! .venv/bin/python -c 'import tkinter' 2>/dev/null; then
+    echo
+    echo "Внимание: в этом Python нет tkinter — окно программы не запустится"
+    echo "(командная строка работает). Установите пакет и запустите setup.sh ещё раз:"
+    echo "  Fedora:         sudo dnf install python3-tkinter"
+    echo "  Debian/Ubuntu:  sudo apt install python3-tk"
+fi
 echo
-echo "Готово. Запуск: ./download.sh \"ссылка на выпуск\""
+echo "Готово. Окно программы: ./golosdownload.sh"
+echo "Командная строка:       ./download.sh \"ссылка на выпуск\""
